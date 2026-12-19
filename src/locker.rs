@@ -36,7 +36,7 @@ use wayland_client::Proxy;
 use wayland_client::protocol::wl_output::WlOutput;
 
 use crate::common::{self, Common, DEFAULT_MENU_ITEM_HEIGHT, MAX_WIDTH};
-use crate::{fl, phone_unlock};
+use crate::{fingerprint, fl, phone_unlock};
 
 /// Minimum time duration of a PAM attempt.
 ///
@@ -132,11 +132,15 @@ fn pam_error_to_message(error: &pam_client::Error) -> String {
     }
 }
 
-pub fn pam_thread(username: String, conversation: Conversation) -> Result<(), pam_client::Error> {
+pub fn pam_thread(
+    service: &str,
+    username: String,
+    conversation: Conversation,
+) -> Result<(), pam_client::Error> {
     //TODO: send errors to GUI, restart process
 
     // Create PAM context
-    let mut context = pam_client::Context::new("cosmic-greeter", Some(&username), conversation)?;
+    let mut context = pam_client::Context::new(service, Some(&username), conversation)?;
 
     // Authenticate the user (ask for password, 2nd-factor token, fingerprint, etc.)
     tracing::info!("authenticate");
@@ -285,6 +289,9 @@ pub enum Message {
     StartPhoneUnlock,
     CancelPhoneUnlock,
     PhoneUnlockFinished(u64, phone_unlock::Result),
+    /// Fingerprint unlock status shown under the password field, or `None`
+    /// when fingerprint unlock is not running.
+    FingerprintHint(Option<String>),
     Surface(surface::Action<Message>),
     Suspend,
     TimeAppletConfig(TimeAppletConfig),
@@ -331,6 +338,7 @@ pub struct App {
     phone_unlock_configured: bool,
     phone_unlock_attempt: Option<(u64, cosmic::iced::task::Handle)>,
     phone_unlock_sequence: u64,
+    fingerprint_hint: Option<String>,
 }
 
 impl App {
@@ -604,6 +612,20 @@ impl App {
                 }
             }
 
+            if let Some(hint) = &self.fingerprint_hint {
+                column = column.push(
+                    widget::container(
+                        widget::row::with_capacity(2)
+                            .spacing(8.0)
+                            .align_y(Alignment::Center)
+                            .push(widget::icon::from_name("auth-fingerprint-symbolic").size(16))
+                            .push(widget::text(hint)),
+                    )
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+                );
+            }
+
             // Show either authenticating message or error message in the same location
             if self.authenticating {
                 column = column.push(
@@ -737,6 +759,7 @@ impl cosmic::Application for App {
             phone_unlock_configured: false,
             phone_unlock_attempt: None,
             phone_unlock_sequence: 0,
+            fingerprint_hint: None,
         };
 
         let task = if cfg!(feature = "logind") && app.flags.logind_available {
@@ -965,6 +988,76 @@ impl cosmic::Application for App {
                                     }
                                 };
 
+                                // With enrolled fingerprints and a password-only PAM
+                                // service, run fingerprint and password in parallel.
+                                // Otherwise keep the single combined transaction.
+                                let fingerprint_enabled = fingerprint::password_service_available()
+                                    && fingerprint::enrolled(&username).await;
+                                let password_service = if fingerprint_enabled {
+                                    fingerprint::PASSWORD_SERVICE
+                                } else {
+                                    "cosmic-greeter"
+                                };
+                                tracing::info!(
+                                    fingerprint_enabled,
+                                    password_service,
+                                    "starting lock screen authentication"
+                                );
+
+                                let fingerprint_future = {
+                                    let mut fp_tx = msg_tx.clone();
+                                    async move {
+                                        if !fingerprint_enabled {
+                                            return futures::future::pending::<()>().await;
+                                        }
+                                        let mut policy = fingerprint::RetryPolicy::default();
+                                        loop {
+                                            let _ = fp_tx
+                                                .send(cosmic::Action::App(
+                                                    Message::FingerprintHint(Some(fl!(
+                                                        "fingerprint-hint"
+                                                    ))),
+                                                ))
+                                                .await;
+                                            let started = tokio::time::Instant::now();
+                                            let mut line_tx = fp_tx.clone();
+                                            let outcome = fingerprint::attempt(move |line| {
+                                                if let fingerprint::WorkerLine::Error(text) = line {
+                                                    let _ = line_tx.try_send(cosmic::Action::App(
+                                                        Message::FingerprintHint(Some(text)),
+                                                    ));
+                                                }
+                                            })
+                                            .await;
+                                            tracing::info!(
+                                                ?outcome,
+                                                "fingerprint attempt finished"
+                                            );
+                                            match policy.next(outcome, started.elapsed()) {
+                                                fingerprint::Next::Unlock => {
+                                                    let _ = fp_tx
+                                                        .send(cosmic::Action::App(Message::Unlock))
+                                                        .await;
+                                                    return;
+                                                }
+                                                fingerprint::Next::Retry(delay) => {
+                                                    tokio::time::sleep(delay).await;
+                                                }
+                                                fingerprint::Next::Stop => {
+                                                    let _ = fp_tx
+                                                        .send(cosmic::Action::App(
+                                                            Message::FingerprintHint(Some(fl!(
+                                                                "fingerprint-stopped"
+                                                            ))),
+                                                        ))
+                                                        .await;
+                                                    return futures::future::pending::<()>().await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
+
                                 let pam_future = async {
                                     loop {
                                         let attempt_start = tokio::time::Instant::now();
@@ -979,6 +1072,7 @@ impl cosmic::Application for App {
                                             let msg_tx = msg_tx.clone();
                                             task::spawn_blocking(move || {
                                                 pam_thread(
+                                                    password_service,
                                                     username,
                                                     Conversation { msg_tx, value_rx },
                                                 )
@@ -1014,7 +1108,13 @@ impl cosmic::Application for App {
 
                                 futures::pin_mut!(heartbeat_future);
                                 futures::pin_mut!(pam_future);
-                                futures::future::select(heartbeat_future, pam_future).await;
+                                futures::pin_mut!(fingerprint_future);
+                                // Dropping the losing futures kills the fingerprint
+                                // worker; the password thread ends once `Unlock`
+                                // drops its input channel.
+                                let auth_future =
+                                    futures::future::select(pam_future, fingerprint_future);
+                                futures::future::select(heartbeat_future, auth_future).await;
                             },
                         ))
                         .abortable();
@@ -1212,6 +1312,11 @@ impl cosmic::Application for App {
                         cosmic::task::message(cosmic::Action::App(Message::Error(err.to_string())))
                     });
             }
+            Message::FingerprintHint(hint) => {
+                if matches!(self.state, State::Locked { .. }) {
+                    self.fingerprint_hint = hint;
+                }
+            }
             Message::TimeAppletConfig(config) => {
                 self.flags.user_data.time_applet_config = config;
             }
@@ -1227,6 +1332,7 @@ impl cosmic::Application for App {
                     self.common.error_opt = None;
                     // Clear value_tx
                     self.value_tx_opt = None;
+                    self.fingerprint_hint = None;
                     // Reset authenticating state
                     self.authenticating = false;
                     // Try to create lockfile when locking
@@ -1257,6 +1363,7 @@ impl cosmic::Application for App {
                         self.value_tx_opt = None;
                         // Stop authenticating
                         self.authenticating = false;
+                        self.fingerprint_hint = None;
 
                         // Try to delete lockfile when unlocking
                         if let Some(ref lockfile) = self.flags.lockfile_opt
