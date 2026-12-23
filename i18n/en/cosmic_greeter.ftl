@@ -42,3 +42,11 @@ auth-error-credentials = Incorrect password. Please check your keyboard layout a
 auth-error-denied = Access denied.
 auth-error-maxtries = Too many failed authentication attempts.
 auth-error-account = Account is unavailable or disabled.
+
+# Tablet lock screen
+tablet-swipe-up = Swipe up to unlock
+tablet-use-password = Use password
+tablet-use-number-pad = Use number pad
+tablet-show-password = Show
+tablet-hide-password = Hide
+tablet-auth-error-credentials = That was not right. Try again.

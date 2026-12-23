@@ -38,6 +38,9 @@ use wayland_client::protocol::wl_output::WlOutput;
 use crate::common::{self, Common, DEFAULT_MENU_ITEM_HEIGHT, MAX_WIDTH};
 use crate::{fingerprint, fl, phone_unlock};
 
+mod tablet;
+mod widgets;
+
 /// Minimum time duration of a PAM attempt.
 ///
 /// If a failed PAM attempt takes less time than this, wait out the rest of
@@ -108,11 +111,14 @@ pub fn main(user: pwd::Passwd) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Convert PAM errors to user-friendly localized messages
-fn pam_error_to_message(error: &pam_client::Error) -> String {
+fn pam_error_to_message(error: &pam_client::Error, tablet_mode: bool) -> String {
     use pam_client::ErrorCode;
 
     // Use the structured error code instead of string matching for reliability
     match error.code() {
+        ErrorCode::AUTH_ERR | ErrorCode::CRED_INSUFFICIENT if tablet_mode => {
+            fl!("tablet-auth-error-credentials")
+        }
         ErrorCode::AUTH_ERR | ErrorCode::CRED_INSUFFICIENT => {
             fl!("auth-error-credentials")
         }
@@ -298,6 +304,7 @@ pub enum Message {
     Error(String),
     Lock,
     Unlock,
+    Tablet(tablet::Message),
 }
 
 impl From<common::Message> for Message {
@@ -339,10 +346,15 @@ pub struct App {
     phone_unlock_attempt: Option<(u64, cosmic::iced::task::Handle)>,
     phone_unlock_sequence: u64,
     fingerprint_hint: Option<String>,
+    tablet: tablet::Tablet,
 }
 
 impl App {
     fn menu(&self, surface_id: SurfaceId) -> Element<'_, Message> {
+        if self.tablet.enabled {
+            return self.tablet_view(surface_id);
+        }
+
         let window_width = self
             .common
             .window_size
@@ -760,6 +772,7 @@ impl cosmic::Application for App {
             phone_unlock_attempt: None,
             phone_unlock_sequence: 0,
             fingerprint_hint: None,
+            tablet: tablet::Tablet::new(),
         };
 
         let task = if cfg!(feature = "logind") && app.flags.logind_available {
@@ -784,8 +797,13 @@ impl cosmic::Application for App {
 
     /// Handle application events here.
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
+        let message = match self.intercept(message) {
+            Ok(message) => message,
+            Err(task) => return task,
+        };
         match message {
-            Message::None => {}
+            // Handled by `intercept`
+            Message::None | Message::Tablet(_) => {}
             Message::Common(common_message) => {
                 if matches!(&common_message, common::Message::Prompt(_, _, Some(_)))
                     && self.authenticating
@@ -869,6 +887,11 @@ impl cosmic::Application for App {
                                 Size::new(unwrapped_size.0 as f32, unwrapped_size.1 as f32 - 32.),
                             )
                         };
+                        let (loc, sub_size) = if self.tablet.enabled {
+                            tablet::full_size(unwrapped_size)
+                        } else {
+                            (loc, sub_size)
+                        };
                         self.common.window_size.insert(
                             surface_id,
                             Size::new(unwrapped_size.0 as f32, unwrapped_size.1 as f32),
@@ -896,6 +919,9 @@ impl cosmic::Application for App {
                         );
 
                         if matches!(self.state, State::Locked { .. }) {
+                            if self.tablet.enabled {
+                                self.tablet.set_subsurface(output.clone(), subsurface_id);
+                            }
                             return cosmic::task::message(cosmic::Action::Surface(
                                 cosmic::surface::action::lock(
                                     || LiveSettings {
@@ -913,6 +939,7 @@ impl cosmic::Application for App {
                     }
                     OutputEvent::Removed => {
                         tracing::info!("output {}: removed", output.id());
+                        self.tablet.forget_output(&output);
                         match self.common.surface_ids.remove(&output) {
                             Some(surface_id) => {
                                 self.common.surface_images.remove(&surface_id);
@@ -947,11 +974,18 @@ impl cosmic::Application for App {
                         } else {
                             (Point::ORIGIN, Size::new(1920., 1080.))
                         };
-                        self.common
-                            .subsurface_rects
-                            .insert(output.clone(), Rectangle::new(loc, sub_size));
+                        let (loc, sub_size) = if self.tablet.enabled {
+                            tablet::full_size(unwrapped_size)
+                        } else {
+                            (loc, sub_size)
+                        };
+                        let rect = Rectangle::new(loc, sub_size);
+                        let old_rect = self.common.subsurface_rects.insert(output.clone(), rect);
 
                         tracing::info!("output {}: info update", output.id());
+                        if self.tablet.enabled && old_rect != Some(rect) {
+                            return self.resize_subsurface(&output);
+                        }
                     }
                 }
             }
@@ -964,16 +998,23 @@ impl cosmic::Application for App {
                     }
 
                     let username = self.flags.user_data.name.clone();
+                    let tablet_mode = self.tablet.enabled;
                     self.phone_unlock_configured =
                         phone_unlock::configured(self.flags.user_data.uid);
                     let (locked_task, locked_handle) =
                         cosmic::task::stream(cosmic::iced::stream::channel(
                             16,
-                            |mut msg_tx: futures::channel::mpsc::Sender<_>| async move {
+                            move |mut msg_tx: futures::channel::mpsc::Sender<_>| async move {
                                 // Send heartbeat once a second to update time.
                                 let heartbeat_future = {
                                     let mut output = msg_tx.clone();
                                     async move {
+                                        // The clock ticks by itself once a minute. Do
+                                        // not wake a tablet more often than that.
+                                        if tablet_mode {
+                                            return futures::future::pending::<()>().await;
+                                        }
+
                                         let mut interval =
                                             tokio::time::interval(Duration::from_secs(1));
 
@@ -1094,7 +1135,7 @@ impl cosmic::Application for App {
                                                 tracing::warn!("authentication error: {}", err);
                                                 msg_tx
                                                     .send(cosmic::Action::App(Message::Error(
-                                                        pam_error_to_message(&err),
+                                                        pam_error_to_message(&err, tablet_mode),
                                                     )))
                                                     .await
                                                     .unwrap();
@@ -1121,6 +1162,7 @@ impl cosmic::Application for App {
 
                     let mut commands = Vec::with_capacity(self.common.surface_ids.len() + 1);
                     commands.push(locked_task);
+                    commands.push(self.tablet.locked());
 
                     self.state = State::Locked {
                         task_handle: locked_handle,
@@ -1160,6 +1202,9 @@ impl cosmic::Application for App {
                             self.common
                                 .surface_names
                                 .insert(subsurface_id, name.clone());
+                            if self.tablet.enabled {
+                                self.tablet.set_subsurface(output.clone(), subsurface_id);
+                            }
 
                             let msg = cosmic::surface::action::subsurface(
                                 move |_: &mut App| SctkSubsurfaceSettings {
@@ -1364,6 +1409,7 @@ impl cosmic::Application for App {
                         // Stop authenticating
                         self.authenticating = false;
                         self.fingerprint_hint = None;
+                        self.tablet.unlocked();
 
                         // Try to delete lockfile when unlocking
                         if let Some(ref lockfile) = self.flags.lockfile_opt
