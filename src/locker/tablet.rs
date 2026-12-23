@@ -21,6 +21,7 @@ use wayland_client::protocol::wl_output::WlOutput;
 
 use super::media::{self, Media};
 use super::notices::{self, Group};
+use super::power;
 use super::widgets::{Fill, Ground, Key, Pages, Picture, Plate, Shake, typed_text};
 use super::{App, Message as AppMessage, State};
 use crate::{common, fl};
@@ -72,13 +73,16 @@ pub enum Message {
     /// A button of the media card was tapped.
     Control(media::Command),
     Notices(Vec<Group>),
+    /// The screen came on or went off.
+    Power(bool),
 }
 
 /// What the resting page follows while the program runs. Nothing is sent unless it changed.
-pub fn subscriptions() -> [Subscription<AppMessage>; 2] {
+pub fn subscriptions() -> [Subscription<AppMessage>; 3] {
     [
         media::subscription().map(|media| AppMessage::Tablet(Message::Media(media))),
         notices::subscription().map(|groups| AppMessage::Tablet(Message::Notices(groups))),
+        power::subscription().map(|on| AppMessage::Tablet(Message::Power(on))),
     ]
 }
 
@@ -101,6 +105,9 @@ pub struct Tablet {
     /// The on-screen keyboard was open before the lock.
     keyboard_was_open: bool,
     subsurfaces: HashMap<WlOutput, SurfaceId>,
+    screen_off: bool,
+    /// Outputs that turned while the screen was off.
+    turned: Vec<WlOutput>,
     media: Option<Media>,
     notices: Vec<Group>,
 }
@@ -119,6 +126,8 @@ impl Tablet {
             idle_timer: false,
             keyboard_was_open: false,
             subsurfaces: HashMap::new(),
+            screen_off: false,
+            turned: Vec::new(),
             media: None,
             notices: Vec::new(),
         }
@@ -312,6 +321,10 @@ impl App {
                 self.tablet.notices = groups;
                 return Task::none();
             }
+            Message::Power(on) => {
+                self.tablet.screen_off = !on;
+                return if on { self.screen_on() } else { Task::none() };
+            }
             message => message,
         };
         if !self.tablet.enabled || !matches!(self.state, State::Locked { .. }) {
@@ -336,7 +349,7 @@ impl App {
                 }
                 self.close_page();
             }
-            Message::Present | Message::Media(_) | Message::Notices(_) => {}
+            Message::Present | Message::Media(_) | Message::Notices(_) | Message::Power(_) => {}
             Message::Control(command) => {
                 if let Some(media) = self.tablet.media.clone() {
                     return cosmic::task::future(async move {
@@ -478,10 +491,24 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Show the page again. A subsurface that was made while the screen was off never got its first
+    /// frame, and would stay invisible until somebody touches it.
+    fn screen_on(&mut self) -> Task<AppMessage> {
+        let turned = std::mem::take(&mut self.tablet.turned);
+        if !self.tablet.enabled || !matches!(self.state, State::Locked { .. }) {
+            return Task::none();
+        }
+        tracing::info!("screen on, {} outputs turned while it was off", turned.len());
+        Task::batch(turned.iter().map(|output| self.resize_subsurface(output)).chain([present()]))
+    }
+
     /// Replace the subsurface of an output that changed its size, for example
     /// in a rotation. The lock surface below it is transparent and keeps the
     /// size that the compositor gave it, because it can only be created once.
     pub(super) fn resize_subsurface(&mut self, output: &WlOutput) -> Task<AppMessage> {
+        if self.tablet.screen_off && !self.tablet.turned.contains(output) {
+            self.tablet.turned.push(output.clone());
+        }
         let Some(old) = self.tablet.subsurfaces.get(output).copied() else {
             return Task::none();
         };

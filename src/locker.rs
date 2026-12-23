@@ -40,6 +40,7 @@ use crate::{fingerprint, fl, phone_unlock};
 
 mod media;
 mod notices;
+mod power;
 mod tablet;
 mod widgets;
 
