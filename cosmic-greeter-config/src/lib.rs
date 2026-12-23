@@ -19,6 +19,10 @@ pub struct Config {
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub users: HashMap<NonZeroU32, user::UserState>,
     pub last_user: Option<NonZeroU32>,
+    /// Use the lock screen for tablets: a clock that slides away to a number
+    /// pad. Read when the locker starts.
+    #[serde(default)]
+    pub tablet_mode: bool,
 }
 
 impl Config {
