@@ -38,6 +38,7 @@ use wayland_client::protocol::wl_output::WlOutput;
 use crate::common::{self, Common, DEFAULT_MENU_ITEM_HEIGHT, MAX_WIDTH};
 use crate::{fingerprint, fl, phone_unlock};
 
+mod media;
 mod tablet;
 mod widgets;
 

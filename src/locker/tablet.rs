@@ -104,7 +104,11 @@ impl Tablet {
         self.waiting = false;
         self.notice = None;
         self.keyboard_was_open = set_on_screen_keyboard(false);
-        present()
+        let pause = cosmic::task::future(async {
+            super::media::pause_videos().await;
+            AppMessage::None
+        });
+        Task::batch([present(), pause])
     }
 
     pub fn unlocked(&mut self) {
