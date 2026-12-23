@@ -61,6 +61,8 @@ pub struct Common<M> {
     pub on_session_lock_event: Option<Box<dyn Fn(SessionLockEvent) -> M>>,
     pub output_names: HashMap<WlOutput, String>,
     pub power_info_opt: Option<(widget::Icon, f64)>,
+    /// The battery takes up power now. Connected to a charger, it may also be full or wait.
+    pub charging: bool,
     pub prompt_opt: Option<(String, bool, Option<String>)>,
     pub rectangle_tracker: Option<RectangleTracker<(SurfaceId, bool)>>,
     pub rectangles: HashMap<(SurfaceId, bool), iced::Rectangle>,
@@ -84,7 +86,7 @@ pub enum Message {
     OnScreenKeyboard,
     SubsurfaceOpened(SurfaceId),
     OutputEvent(OutputEvent, WlOutput),
-    PowerInfo(Option<(f64, bool, bool)>),
+    PowerInfo(Option<(f64, bool, bool, bool)>),
     Prompt(String, bool, Option<String>),
     SessionLockEvent(SessionLockEvent),
     Tick,
@@ -129,6 +131,7 @@ impl<M: From<Message> + Send + 'static> Common<M> {
             on_session_lock_event: None,
             output_names: HashMap::new(),
             power_info_opt: None,
+            charging: false,
             prompt_opt: None,
             subsurface_rects: HashMap::new(),
             surface_ids: HashMap::new(),
@@ -323,7 +326,8 @@ impl<M: From<Message> + Send + 'static> Common<M> {
                 }
             }
             Message::PowerInfo(power_info_opt) => {
-                if let Some((level, on_battery, threshold_enabled)) = power_info_opt {
+                if let Some((level, on_battery, threshold_enabled, charging)) = power_info_opt {
+                    self.charging = charging;
                     self.charging_limit = Some(threshold_enabled);
                     self.update_battery(level, on_battery);
                 }

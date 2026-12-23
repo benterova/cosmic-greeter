@@ -50,3 +50,5 @@ tablet-use-number-pad = Use number pad
 tablet-show-password = Show
 tablet-hide-password = Hide
 tablet-auth-error-credentials = That was not right. Try again.
+tablet-charging = charging
+tablet-more-notifications = +{ $count } more

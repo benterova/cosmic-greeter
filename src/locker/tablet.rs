@@ -12,14 +12,16 @@ use cosmic::cctk::wayland_protocols::xdg::shell::client::xdg_positioner::Gravity
 use cosmic::iced::keyboard::{Key as KeyboardKey, Modifiers, key::Named};
 use cosmic::iced::runtime::core::window::Id as SurfaceId;
 use cosmic::iced::runtime::platform_specific::wayland::subsurface::SctkSubsurfaceSettings;
-use cosmic::iced::{Alignment, Length, Point, Rectangle, Size};
+use cosmic::iced::{Alignment, Length, Point, Rectangle, Size, Subscription};
 use cosmic::{Application, Element, surface, theme, widget};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::time::Instant;
 use wayland_client::protocol::wl_output::WlOutput;
 
-use super::widgets::{Fill, Key, Pages, Shake, typed_text};
+use super::media::{self, Media};
+use super::notices::{self, Group};
+use super::widgets::{Fill, Ground, Key, Pages, Picture, Plate, Shake, typed_text};
 use super::{App, Message as AppMessage, State};
 use crate::{common, fl};
 
@@ -29,6 +31,19 @@ const IDLE: Duration = Duration::from_secs(30);
 const MAX_DOTS: usize = 20;
 /// Smallest size of anything that can be tapped.
 const TARGET: f32 = 56.0;
+/// Widest that the cards on the resting page get.
+const CARDS: f32 = 600.0;
+/// Height of the media card, and of its cover.
+const MEDIA: f32 = 96.0;
+const ART: f32 = 76.0;
+/// Height of an application with notifications, and of the line that counts the rest.
+const ROW: f32 = 52.0;
+const MORE: f32 = 32.0;
+/// More applications than this are only counted.
+const MAX_ROWS: usize = 4;
+const GAP: f32 = 12.0;
+/// Above and below the rows.
+const EDGE: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Entry {
@@ -52,6 +67,19 @@ pub enum Message {
     Confirm,
     Entry(Entry),
     ToggleReveal,
+    /// Another player matters now, or it changed.
+    Media(Option<Media>),
+    /// A button of the media card was tapped.
+    Control(media::Command),
+    Notices(Vec<Group>),
+}
+
+/// What the resting page follows while the program runs. Nothing is sent unless it changed.
+pub fn subscriptions() -> [Subscription<AppMessage>; 2] {
+    [
+        media::subscription().map(|media| AppMessage::Tablet(Message::Media(media))),
+        notices::subscription().map(|groups| AppMessage::Tablet(Message::Notices(groups))),
+    ]
 }
 
 /// State of the tablet lock screen.
@@ -73,6 +101,8 @@ pub struct Tablet {
     /// The on-screen keyboard was open before the lock.
     keyboard_was_open: bool,
     subsurfaces: HashMap<WlOutput, SurfaceId>,
+    media: Option<Media>,
+    notices: Vec<Group>,
 }
 
 impl Tablet {
@@ -89,6 +119,8 @@ impl Tablet {
             idle_timer: false,
             keyboard_was_open: false,
             subsurfaces: HashMap::new(),
+            media: None,
+            notices: Vec::new(),
         }
     }
 
@@ -185,6 +217,15 @@ fn split_day_period(time: &str) -> (String, String) {
     (clock.join(" "), period.collect::<Vec<_>>().join(" "))
 }
 
+/// How many rows fit into `room`, and whether a line for the others follows them.
+fn fit_rows(count: usize, room: f32) -> (usize, bool) {
+    (0..=count.min(MAX_ROWS))
+        .rev()
+        .map(|rows| (rows, rows < count))
+        .find(|(rows, more)| *rows as f32 * ROW + if *more { MORE } else { 0.0 } <= room)
+        .unwrap_or((0, false))
+}
+
 impl App {
     fn prompt_value(&self) -> Option<&str> {
         self.common
@@ -261,6 +302,18 @@ impl App {
     }
 
     pub(super) fn update_tablet(&mut self, message: Message) -> Task<AppMessage> {
+        // These come at any time, so that the page is complete when the session is locked.
+        let message = match message {
+            Message::Media(media) => {
+                self.tablet.media = media;
+                return Task::none();
+            }
+            Message::Notices(groups) => {
+                self.tablet.notices = groups;
+                return Task::none();
+            }
+            message => message,
+        };
         if !self.tablet.enabled || !matches!(self.state, State::Locked { .. }) {
             self.tablet.idle_timer = false;
             return Task::none();
@@ -283,7 +336,15 @@ impl App {
                 }
                 self.close_page();
             }
-            Message::Present => {}
+            Message::Present | Message::Media(_) | Message::Notices(_) => {}
+            Message::Control(command) => {
+                if let Some(media) = self.tablet.media.clone() {
+                    return cosmic::task::future(async move {
+                        media::control(media, command).await;
+                        AppMessage::None
+                    });
+                }
+            }
             Message::Digit(digit) => self.edit(|value| value.push(digit)),
             Message::Delete => self.edit(|value| {
                 value.pop();
@@ -497,9 +558,13 @@ impl App {
             row = row.push(icon.clone().size(22));
         }
         if let Some((icon, percent)) = &self.common.power_info_opt {
+            let mut text = format!("{percent:.0}%");
+            if self.common.charging {
+                text = format!("{text}, {}", fl!("tablet-charging"));
+            }
             row = row
                 .push(icon.clone().size(22))
-                .push(widget::text::title4(format!("{percent:.0}%")));
+                .push(widget::text::title4(text));
         }
         row.height(Length::Fixed(TARGET)).into()
     }
@@ -547,7 +612,7 @@ impl App {
             widget::column::with_capacity(2)
                 .spacing(4)
                 .align_x(Alignment::Center)
-                .push(widget::icon::from_name("go-up-symbolic").size(20))
+                .push(symbol("go-up-symbolic", 20.0))
                 .push(widget::text::title4(fl!("tablet-swipe-up"))),
         );
 
@@ -559,8 +624,44 @@ impl App {
             .push(widget::space::vertical().height(Length::Fixed(size.height * 0.09)))
             .push(widget::text::title2(self.common.time.format_date()))
             .push(time)
-            .push(widget::space::vertical().height(Length::Fill))
+            .push(widget::responsive(|room| self.cards(room)))
             .push(widget::container(hints).padding([0, 32, 32, 32]))
+            .into()
+    }
+
+    /// What plays and who wrote, in the `room` between the clock and the hint.
+    fn cards(&self, room: Size) -> Element<'_, AppMessage> {
+        // Keeps clear of the clock and the hint.
+        let mut left = room.height - 2.0 * GAP;
+        let mut cards = widget::column::with_capacity(2).spacing(GAP);
+        if let Some(media) = self.tablet.media.as_ref().filter(|_| left >= MEDIA) {
+            cards = cards.push(media_card(media));
+            left -= MEDIA + GAP;
+        }
+        let (rows, more) = fit_rows(self.tablet.notices.len(), left - 2.0 * EDGE);
+        if rows > 0 || more {
+            let mut list = widget::column::with_capacity(rows + 1);
+            for group in &self.tablet.notices[..rows] {
+                list = list.push(notice_row(group));
+            }
+            if more {
+                let count = self.tablet.notices.len() - rows;
+                let text = fl!("tablet-more-notifications", count = count);
+                let text = widget::container(widget::text(text).size(16))
+                    .padding([0, 0, 0, 64])
+                    .center_y(Length::Fixed(MORE));
+                list = list.push(Plate::new(text).opacity(0.75));
+            }
+            let list = list.width(Length::Fill).padding([EDGE, 0.0]);
+            cards = cards.push(Plate::new(list).ground(Ground::Card, 24.0));
+        }
+        // Leaves room for the longest list, so that nothing moves when one arrives.
+        let longest = MEDIA + MAX_ROWS as f32 * ROW + MORE + 2.0 * EDGE + 3.0 * GAP;
+        let above = GAP + ((room.height - longest) / 2.0).clamp(0.0, 36.0);
+        let width = (room.width - 64.0).clamp(0.0, CARDS);
+        widget::container(cards.width(Length::Fixed(width)))
+            .padding([above, 0.0, 0.0, 0.0])
+            .center_x(Length::Fill)
             .into()
     }
 
@@ -851,6 +952,105 @@ impl App {
     }
 }
 
+/// One line that ends in dots if it is too long.
+fn line<'a>(text: &'a str, size: f32) -> widget::Text<'a, cosmic::Theme> {
+    use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
+    widget::text(text)
+        .size(size)
+        .width(Length::Fill)
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+}
+
+fn symbol(name: &'static str, size: f32) -> Picture {
+    Picture::icon(widget::icon::from_name(name).handle(), size)
+}
+
+/// A rounded square for something that has no picture.
+fn tile<'a>(name: &'static str, side: f32) -> Element<'a, AppMessage> {
+    let content = widget::container(symbol(name, (side * 0.5).round())).center(Length::Fixed(side));
+    Plate::new(content).ground(Ground::Tint, side * 0.18).into()
+}
+
+fn media_card(media: &Media) -> Element<'_, AppMessage> {
+    let cover = match &media.cover {
+        Some(cover) => Picture::image(cover.clone(), ART, ART * 0.18).into(),
+        None => tile("audio-x-generic-symbolic", ART),
+    };
+    let mut texts = widget::column::with_capacity(2)
+        .spacing(4)
+        .width(Length::Fill)
+        .push(line(&media.title, 20.0).font(cosmic::font::semibold()));
+    if !media.artist.is_empty() {
+        texts = texts.push(Plate::new(line(&media.artist, 16.0)).opacity(0.75));
+    }
+    let play = if media.playing {
+        "media-playback-pause-symbolic"
+    } else {
+        "media-playback-start-symbolic"
+    };
+    let buttons = [
+        (
+            "media-skip-backward-symbolic",
+            media::Command::Previous,
+            Fill::None,
+            media.can_previous,
+        ),
+        (
+            play,
+            media::Command::PlayPause,
+            Fill::Normal,
+            media.can_toggle,
+        ),
+        (
+            "media-skip-forward-symbolic",
+            media::Command::Next,
+            Fill::None,
+            media.can_next,
+        ),
+    ];
+    let mut row = widget::row::with_capacity(5)
+        .height(Length::Fixed(MEDIA))
+        .padding([0, 14, 0, 10])
+        .align_y(Alignment::Center)
+        .push(cover)
+        .push(widget::space::horizontal().width(Length::Fixed(16.0)))
+        .push(texts)
+        .push(widget::space::horizontal().width(Length::Fixed(8.0)));
+    for (name, command, fill, _) in buttons.into_iter().filter(|(.., usable)| *usable) {
+        row = row.push(
+            Key::new(symbol(name, 26.0), TARGET, TARGET)
+                .fill(fill)
+                .on_tap(AppMessage::Tablet(Message::Control(command))),
+        );
+    }
+    Plate::new(row).ground(Ground::Card, 24.0).into()
+}
+
+/// Who wrote and how often, never what.
+fn notice_row(group: &Group) -> Element<'_, AppMessage> {
+    const ICON: f32 = 38.0;
+    let icon = match &group.app.icon {
+        Some(icon) => Picture::icon(icon.clone(), ICON).into(),
+        None => tile("notification-symbolic", ICON),
+    };
+    let count = widget::text(group.count.to_string())
+        .size(14)
+        .font(cosmic::font::bold());
+    let badge = widget::container(count)
+        .padding([0, 8])
+        .center_y(Length::Fixed(24.0));
+    widget::row::with_capacity(3)
+        .spacing(16)
+        .height(Length::Fixed(ROW))
+        .padding([0, 14, 0, 10])
+        .align_y(Alignment::Center)
+        .push(icon)
+        .push(line(&group.app.name, 18.0))
+        .push(Plate::new(badge).ground(Ground::Accent, 12.0))
+        .into()
+}
+
 fn large<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> widget::Text<'a, cosmic::Theme> {
     widget::text::body(text).size(18)
 }
@@ -877,7 +1077,18 @@ fn action<'a>(label: String, message: Option<AppMessage>) -> Element<'a, AppMess
 
 #[cfg(test)]
 mod tests {
-    use super::split_day_period;
+    use super::{MORE, ROW, fit_rows, split_day_period};
+
+    #[test]
+    fn rows_fit_into_the_room() {
+        assert_eq!(fit_rows(0, 500.0), (0, false));
+        assert_eq!(fit_rows(4, 500.0), (4, false));
+        assert_eq!(fit_rows(9, 500.0), (4, true));
+        assert_eq!(fit_rows(3, 2.0 * ROW + MORE), (2, true));
+        assert_eq!(fit_rows(3, 2.0 * ROW + MORE - 1.0), (1, true));
+        assert_eq!(fit_rows(3, MORE), (0, true));
+        assert_eq!(fit_rows(3, -20.0), (0, false));
+    }
 
     #[test]
     fn day_period_is_split_off() {

@@ -39,6 +39,7 @@ use crate::common::{self, Common, DEFAULT_MENU_ITEM_HEIGHT, MAX_WIDTH};
 use crate::{fingerprint, fl, phone_unlock};
 
 mod media;
+mod notices;
 mod tablet;
 mod widgets;
 
@@ -1497,6 +1498,10 @@ impl cosmic::Application for App {
         #[cfg(feature = "logind")]
         if self.flags.logind_available {
             subscriptions.push(crate::logind::subscription());
+        }
+
+        if self.tablet.enabled {
+            subscriptions.extend(tablet::subscriptions());
         }
 
         Subscription::batch(subscriptions)

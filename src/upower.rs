@@ -7,7 +7,7 @@ use std::time::Duration;
 use upower_zbus::{BatteryState, BatteryType, UPowerProxy};
 use zbus::{Connection, Result};
 
-pub fn subscription() -> Subscription<Option<(f64, bool, bool)>> {
+pub fn subscription() -> Subscription<Option<(f64, bool, bool, bool)>> {
     struct PowerSubscription;
 
     Subscription::run_with(TypeId::of::<PowerSubscription>(), |_| {
@@ -30,7 +30,7 @@ pub fn subscription() -> Subscription<Option<(f64, bool, bool)>> {
 }
 
 //TODO: use never type?
-pub async fn handler(msg_tx: &mut mpsc::Sender<Option<(f64, bool, bool)>>) -> Result<()> {
+pub async fn handler(msg_tx: &mut mpsc::Sender<Option<(f64, bool, bool, bool)>>) -> Result<()> {
     let zbus = Connection::system().await?;
     let upower = UPowerProxy::new(&zbus).await?;
     let dev = upower.get_display_device().await?;
@@ -70,6 +70,7 @@ pub async fn handler(msg_tx: &mut mpsc::Sender<Option<(f64, bool, bool)>>) -> Re
                 percent,
                 state == BatteryState::Discharging,
                 threshold_enabled,
+                state == BatteryState::Charging,
             ));
         }
 

@@ -8,10 +8,11 @@
 
 use cosmic::iced::core::{
     Background, Border, Clipboard, Color, Event, Layout, Length, Point, Rectangle, Renderer as _,
-    Shell, Size, Vector, Widget, keyboard, layout, mouse, overlay, renderer, touch,
+    Shell, Size, Vector, Widget, image, keyboard, layout, mouse, overlay, renderer, svg, touch,
     widget::{Operation, Tree, tree},
     window,
 };
+use cosmic::widget::icon;
 use cosmic::{Element, Renderer, Theme};
 use std::time::{Duration, Instant};
 
@@ -218,8 +219,8 @@ impl Slide {
 }
 
 /// The resting page and the unlock page on top of each other. A swipe moves
-/// between them and a tap on the resting page opens the unlock page. The
-/// status stays in place on both.
+/// between them and a tap on the resting page opens the unlock page, unless
+/// something on the page keeps the tap. The status stays in place on both.
 pub struct Pages<'a, Message> {
     children: [Element<'a, Message>; 3],
     open: bool,
@@ -343,6 +344,32 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Pages<'_, Message> {
             }
         }
 
+        // The resting page takes taps while it is at rest. It never keeps a
+        // press, so a swipe can start anywhere, and it always sees how one ends.
+        let captured = shell.is_event_captured();
+        let at_rest = !self.open && slide.progress < 0.05;
+        if matches!(event, Event::Window(_))
+            || match input {
+                Some(Input::Down(..)) => at_rest,
+                Some(_) => true,
+                None => false,
+            }
+        {
+            if let Some(layout) = layout.children().next() {
+                self.children[0].as_widget_mut().update(
+                    &mut tree.children[0],
+                    event,
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            }
+        }
+        let tap_kept = !captured && shell.is_event_captured();
+
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             if slide.step(*now) {
                 shell.request_redraw();
@@ -365,7 +392,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Pages<'_, Message> {
             Some(Input::Up(finger)) => {
                 if let Some(release) = slide.release(finger, now) {
                     match release {
-                        Release::Tap if self.open => {}
+                        Release::Tap if self.open || tap_kept => {}
                         Release::Tap | Release::Open => shell.publish(self.on_open.clone()),
                         Release::Close => shell.publish(self.on_close.clone()),
                     }
@@ -502,12 +529,16 @@ pub enum Fill {
 
 /// A large round key that acts when it is touched, like the keys of a phone.
 /// Several fingers can overlap without losing a key.
+///
+/// With [`Key::on_tap`] it acts when the finger lifts instead, and only if the
+/// finger did not move, so a swipe can start on it.
 pub struct Key<'a, Message> {
     content: Element<'a, Message>,
     size: Size<Length>,
     height: f32,
     fill: Fill,
     on_press: Option<Message>,
+    on_tap: bool,
 }
 
 impl<'a, Message: Clone + 'a> Key<'a, Message> {
@@ -518,6 +549,7 @@ impl<'a, Message: Clone + 'a> Key<'a, Message> {
             height,
             fill: Fill::Normal,
             on_press: None,
+            on_tap: false,
         }
     }
 
@@ -537,11 +569,62 @@ impl<'a, Message: Clone + 'a> Key<'a, Message> {
         self.on_press = message;
         self
     }
+
+    pub fn on_tap(mut self, message: Message) -> Self {
+        self.on_press = Some(message);
+        self.on_tap = true;
+        self
+    }
+}
+
+impl<Message: Clone> Key<'_, Message> {
+    fn update_tap(
+        &self,
+        state: &mut KeyState,
+        input: Option<Input>,
+        bounds: Rectangle,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        match input {
+            Some(Input::Down(finger, position))
+                if state.finger.is_none() && bounds.contains(position) =>
+            {
+                state.finger = Some(finger);
+                state.start = position;
+                state.lit_until = Some(Instant::now() + HIGHLIGHT);
+                shell.request_redraw();
+            }
+            Some(Input::Move(finger, position))
+                if state.finger == Some(finger) && position.distance(state.start) > SLOP =>
+            {
+                state.finger = None;
+                state.lit_until = None;
+                shell.request_redraw();
+            }
+            Some(Input::Up(finger)) if state.finger == Some(finger) => {
+                state.finger = None;
+                // The layout may have changed below the finger.
+                if bounds.contains(state.start)
+                    && let Some(message) = &self.on_press
+                {
+                    shell.capture_event();
+                    shell.publish(message.clone());
+                }
+                shell.request_redraw();
+            }
+            Some(Input::Lost(finger)) if state.finger == Some(finger) => {
+                state.finger = None;
+                shell.request_redraw();
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct KeyState {
     finger: Option<Option<touch::Finger>>,
+    start: Point,
     lit_until: Option<Instant>,
 }
 
@@ -618,6 +701,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Key<'_, Message> {
                     shell.request_redraw_at(until);
                 }
             }
+            return;
+        }
+        if self.on_tap {
+            self.update_tap(state, classify(event, cursor), layout.bounds(), shell);
             return;
         }
         match classify(event, cursor) {
@@ -724,6 +811,271 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Key<'_, Message> {
 impl<'a, Message: Clone + 'a> From<Key<'a, Message>> for Element<'a, Message> {
     fn from(key: Key<'a, Message>) -> Self {
         Element::new(key)
+    }
+}
+
+/// What is behind the content of a [`Plate`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ground {
+    None,
+    /// Keeps text readable on any wallpaper.
+    Card,
+    /// A trace of the text colour.
+    Tint,
+    Accent,
+}
+
+/// Something on the resting page that does nothing when it is tapped, and
+/// fades with the page. A swipe can start on it.
+pub struct Plate<'a, Message> {
+    content: Element<'a, Message>,
+    ground: Ground,
+    radius: f32,
+    opacity: f32,
+}
+
+impl<'a, Message: 'a> Plate<'a, Message> {
+    pub fn new(content: impl Into<Element<'a, Message>>) -> Self {
+        Self {
+            content: content.into(),
+            ground: Ground::None,
+            radius: 0.0,
+            opacity: 1.0,
+        }
+    }
+
+    pub fn ground(mut self, ground: Ground, radius: f32) -> Self {
+        self.ground = ground;
+        self.radius = radius;
+        self
+    }
+
+    /// Opacity of the content.
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+}
+
+/// The finger that touches a [`Plate`], and where it began.
+#[derive(Debug, Default)]
+struct PlateState(Option<(Option<touch::Finger>, Point)>);
+
+impl<Message> Widget<Message, Theme, Renderer> for Plate<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<PlateState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(PlateState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        let PlateState(touch) = tree.state.downcast_mut();
+        match classify(event, cursor) {
+            Some(Input::Down(finger, position))
+                if touch.is_none() && layout.bounds().contains(position) =>
+            {
+                *touch = Some((finger, position));
+            }
+            Some(Input::Move(finger, position))
+                if touch.is_some_and(|(own, start)| {
+                    own == finger && position.distance(start) > SLOP
+                }) =>
+            {
+                *touch = None;
+            }
+            Some(Input::Up(finger)) if touch.is_some_and(|(own, _)| own == finger) => {
+                *touch = None;
+                shell.capture_event();
+            }
+            Some(Input::Lost(finger)) if touch.is_some_and(|(own, _)| own == finger) => {
+                *touch = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let alpha = style.text_color.a;
+        let accent = &theme.cosmic().accent_button;
+        let card = &theme.cosmic().background(false).component;
+        let ground = match self.ground {
+            Ground::None => None,
+            Ground::Card => Some(Color::from(card.base).scale_alpha(0.6 * alpha)),
+            Ground::Tint => Some(style.text_color.scale_alpha(0.14)),
+            Ground::Accent => Some(Color::from(accent.base).scale_alpha(alpha)),
+        };
+        if let Some(color) = ground {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    border: Border::default().rounded(self.radius),
+                    ..renderer::Quad::default()
+                },
+                Background::Color(color),
+            );
+        }
+        let mut style = faded(style, self.opacity);
+        if self.ground == Ground::Accent {
+            let on = Color::from(accent.on).scale_alpha(alpha * self.opacity);
+            style.text_color = on;
+            style.icon_color = on;
+        }
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            &style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+}
+
+impl<'a, Message: 'a> From<Plate<'a, Message>> for Element<'a, Message> {
+    fn from(plate: Plate<'a, Message>) -> Self {
+        Element::new(plate)
+    }
+}
+
+/// A square picture or icon that fades with the page.
+pub struct Picture {
+    data: icon::Data,
+    symbolic: bool,
+    side: f32,
+    radius: f32,
+}
+
+impl Picture {
+    pub fn icon(icon: icon::Handle, side: f32) -> Self {
+        Self {
+            data: icon.data,
+            symbolic: icon.symbolic,
+            side,
+            radius: 0.0,
+        }
+    }
+
+    pub fn image(image: image::Handle, side: f32, radius: f32) -> Self {
+        Self {
+            data: icon::Data::Image(image),
+            symbolic: false,
+            side,
+            radius,
+        }
+    }
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for Picture {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.side), Length::Fixed(self.side))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(Size::new(self.side, self.side))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let opacity = style.text_color.a;
+        match &self.data {
+            icon::Data::Image(handle) => image::Renderer::draw_image(
+                renderer,
+                image::Image {
+                    border_radius: self.radius.into(),
+                    ..image::Image::new(handle.clone())
+                        .filter_method(image::FilterMethod::Linear)
+                        .opacity(opacity)
+                        .snap(true)
+                },
+                bounds,
+                bounds,
+            ),
+            icon::Data::Svg(handle) => {
+                let mut picture = svg::Svg::new(handle.clone());
+                // The alpha of a colour filter is ignored.
+                picture.color = self.symbolic.then_some(Color {
+                    a: 1.0,
+                    ..style.icon_color
+                });
+                picture.opacity = opacity;
+                svg::Renderer::draw_svg(renderer, picture, bounds, bounds);
+            }
+        }
+    }
+}
+
+impl<'a, Message: 'a> From<Picture> for Element<'a, Message> {
+    fn from(picture: Picture) -> Self {
+        Element::new(picture)
     }
 }
 
