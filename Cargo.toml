@@ -175,3 +175,7 @@ cosmic-protocols = { git = "https://github.com/pop-os/cosmic-protocols//", rev =
 # cosmic-theme = { path = "../libcosmic/cosmic-theme" }
 # iced_futures = { path = "../libcosmic/iced/futures" }
 # iced_winit = { path = "../libcosmic/iced/winit" }
+
+# Fixed version of 1.7.0, whose threads can get stuck and keep waking up
+[patch.crates-io]
+blocking = { git = "https://github.com/benterova/blocking", rev = "879a04b9709a5347dd528cf2d51caab6dcbfd24a" }
