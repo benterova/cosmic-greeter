@@ -86,8 +86,11 @@ impl GreeterProxy {
             let mut user_data = UserData::from(user.clone());
 
             //IMPORTANT: Assume the identity of the user to ensure we don't read user file data as root
-            run_as_user(&user, || user_data.load_config_as_user())
-                .map_err(|err| GreeterError::RunAsUser(err.to_string()))?;
+            run_as_user(&user, || {
+                user_data.load_config_as_user();
+                user_data.load_wallpapers_as_user();
+            })
+            .map_err(|err| GreeterError::RunAsUser(err.to_string()))?;
 
             user_datas.push(user_data);
         }

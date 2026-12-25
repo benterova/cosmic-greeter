@@ -289,7 +289,6 @@ pub enum Message {
     OutputEvent(OutputEvent, WlOutput),
     SessionLockEvent(SessionLockEvent),
     Channel(mpsc::Sender<String>),
-    BackgroundState(cosmic_bg_config::state::State),
     DropdownToggle(Dropdown),
     KeyboardLayout(usize),
     Inhibit(Arc<OwnedFd>),
@@ -859,8 +858,6 @@ impl cosmic::Application for App {
                                     self.common
                                         .surface_names
                                         .insert(subsurface_id, output_name.clone());
-                                    self.common.surface_images.remove(&surface_id);
-                                    self.common.update_wallpapers(&self.flags.user_data);
                                     let text_input_id =
                                         widget::Id::new(format!("input-{output_name}",));
                                     self.common
@@ -945,7 +942,6 @@ impl cosmic::Application for App {
                         self.tablet.forget_output(&output);
                         match self.common.surface_ids.remove(&output) {
                             Some(surface_id) => {
-                                self.common.surface_images.remove(&surface_id);
                                 self.common.surface_names.remove(&surface_id);
                                 self.common.window_size.remove(&surface_id);
                                 if let Some(n) = self.common.surface_names.remove(&surface_id) {
@@ -1258,12 +1254,6 @@ impl cosmic::Application for App {
             Message::Channel(value_tx) => {
                 self.value_tx_opt = Some(value_tx);
             }
-            Message::BackgroundState(bg_state) => {
-                self.flags.user_data.bg_state = bg_state;
-                self.flags.user_data.load_wallpapers_as_user();
-                self.common.surface_images.clear();
-                self.common.update_wallpapers(&self.flags.user_data);
-            }
             Message::DropdownToggle(dropdown) => {
                 if self.dropdown_opt == Some(dropdown) {
                     self.dropdown_opt = None;
@@ -1462,24 +1452,9 @@ impl cosmic::Application for App {
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
-        let mut subscriptions = Vec::with_capacity(7);
+        let mut subscriptions = Vec::with_capacity(6);
 
         subscriptions.push(self.common.subscription().map(Message::from));
-
-        struct BackgroundSubscription;
-        subscriptions.push(
-            cosmic_config::config_state_subscription(
-                TypeId::of::<BackgroundSubscription>(),
-                cosmic_bg_config::NAME.into(),
-                cosmic_bg_config::state::State::version(),
-            )
-            .map(|res| {
-                if !res.errors.is_empty() {
-                    tracing::info!("errors loading background state: {:?}", res.errors);
-                }
-                Message::BackgroundState(res.config)
-            }),
-        );
 
         struct TimeAppletSubscription;
         subscriptions.push(

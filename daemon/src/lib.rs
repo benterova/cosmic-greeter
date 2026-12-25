@@ -170,6 +170,8 @@ impl UserData {
         tracing::error!("failed to load icon for user {:?}", self.name)
     }
 
+    /// Read what both the lock screen and the greeter show. The greeter also needs
+    /// [`Self::load_wallpapers_as_user`]. The lock screen does not draw a wallpaper.
     pub fn load_config_as_user(&mut self) {
         self.icon_opt = None;
         self.theme_opt = None;
@@ -262,8 +264,6 @@ impl UserData {
                 ),
             ));
         }
-        self.load_wallpapers_as_user();
-
         match cosmic_config::Config::new("com.system76.CosmicComp", CosmicCompConfig::VERSION) {
             Ok(config_handler) => {
                 match CosmicCompConfig::get_entry(&config_handler) {
@@ -334,5 +334,27 @@ impl From<pwd::Passwd> for UserData {
             full_name,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wallpapers_are_read_only_on_request() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let mut user_data = UserData::default();
+        user_data
+            .bg_state
+            .wallpapers
+            .push((String::new(), BgSource::Path(path.clone())));
+        assert!(user_data.bg_path_data.is_empty());
+
+        user_data.load_wallpapers_as_user();
+        assert_eq!(
+            user_data.bg_path_data.get(&path),
+            Some(&fs::read(&path).unwrap())
+        );
     }
 }

@@ -1091,6 +1091,7 @@ impl App {
             }
         };
 
+        self.common.update_wallpapers(user_data);
         self.common.update_user_data(user_data);
 
         if let Some(builder) = &user_data.theme_builder_opt {
