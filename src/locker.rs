@@ -22,7 +22,7 @@ use cosmic_greeter_daemon::{TimeAppletConfig, UserData};
 use std::any::TypeId;
 use std::ffi::{CStr, CString};
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{env, fs, process};
@@ -54,6 +54,38 @@ fn lockfile_opt() -> Option<PathBuf> {
     let runtime_dir = dirs::runtime_dir()?;
     let session_id = env::var("XDG_SESSION_ID").ok()?;
     Some(runtime_dir.join(format!("cosmic-greeter-{}.lock", session_id)))
+}
+
+/// Removes the lockfiles of sessions that ended while they were locked.
+///
+/// The runtime folder of the user outlives a session, and other programs take any lockfile as a
+/// sign that the screen is locked. The file of a session that logind still knows stays: after a
+/// crash, it is what keeps that session locked.
+fn remove_old_lockfiles(own: &Path, sessions: &Path) {
+    // Without the list of logind, nothing says which sessions have ended.
+    if !sessions.is_dir() {
+        return;
+    }
+    let Some(entries) = own.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("cosmic-greeter-"))
+            .and_then(|name| name.strip_suffix(".lock"))
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if path == own || !matches!(sessions.join(id).try_exists(), Ok(false)) {
+            continue;
+        }
+        if let Err(err) = fs::remove_file(&path) {
+            tracing::warn!("failed to remove old lockfile {:?}: {}", path, err);
+        }
+    }
 }
 
 pub fn main(user: pwd::Passwd) -> Result<(), Box<dyn std::error::Error>> {
@@ -93,13 +125,18 @@ pub fn main(user: pwd::Passwd) -> Result<(), Box<dyn std::error::Error>> {
     // We are already the user at this point
     user_data.load_config_as_user();
 
+    let lockfile_opt = lockfile_opt();
+    if let Some(ref lockfile) = lockfile_opt {
+        remove_old_lockfiles(lockfile, Path::new("/run/systemd/sessions"));
+    }
+
     let flags = Flags {
         user_icon: user_data
             .icon_opt
             .take()
             .map(widget::image::Handle::from_bytes),
         user_data,
-        lockfile_opt: lockfile_opt(),
+        lockfile_opt,
         #[cfg(feature = "logind")]
         logind_available: crate::logind::is_available(),
         #[cfg(not(feature = "logind"))]
@@ -1484,5 +1521,40 @@ impl cosmic::Application for App {
         }
 
         Subscription::batch(subscriptions)
+    }
+}
+
+#[cfg(test)]
+mod lockfile_tests {
+    use super::remove_old_lockfiles;
+    use std::{env, fs, process};
+
+    #[test]
+    fn only_lockfiles_of_ended_sessions_are_removed() {
+        let dir = env::temp_dir().join(format!("cosmic-greeter-lockfiles-{}", process::id()));
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        // 1 has ended, 3 is another session that is still there, 57 is our own
+        fs::write(sessions.join("3"), "").unwrap();
+        let names = [
+            "cosmic-greeter-1.lock",
+            "cosmic-greeter-3.lock",
+            "cosmic-greeter-57.lock",
+            "cosmic-greeter-.lock",
+            "wayland-1.lock",
+        ];
+        for name in names {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let own = dir.join("cosmic-greeter-57.lock");
+        let left = || names.map(|name| dir.join(name).exists());
+
+        remove_old_lockfiles(&own, &dir.join("no logind"));
+        assert_eq!(left(), [true; 5]);
+
+        remove_old_lockfiles(&own, &sessions);
+        assert_eq!(left(), [false, true, true, true, true]);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
