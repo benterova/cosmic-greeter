@@ -55,6 +55,8 @@ pub struct Common<M> {
     pub core: Core,
     pub error_opt: Option<String>,
     pub fallback_background: widget::image::Handle,
+    /// Load and follow keyboard layouts, for a screen that has a layout menu.
+    keyboard_layouts: bool,
     pub layouts_opt: Option<Arc<xkb_data::KeyboardLayouts>>,
     pub network_icon_opt: Option<widget::Icon>,
     pub on_output_event: Option<Box<dyn Fn(OutputEvent, WlOutput) -> M>>,
@@ -96,7 +98,7 @@ pub enum Message {
 }
 
 impl<M: From<Message> + Send + 'static> Common<M> {
-    pub fn init(mut core: Core) -> (Self, Task<M>) {
+    pub fn init(mut core: Core, keyboard_layouts: bool) -> (Self, Task<M>) {
         core.window.show_window_menu = false;
         core.window.show_headerbar = false;
         // XXX must be false or define custom style to have transparent bg
@@ -105,13 +107,15 @@ impl<M: From<Message> + Send + 'static> Common<M> {
         core.window.show_minimize = false;
         core.window.use_template = false;
 
-        let layouts_opt = match xkb_data::all_keyboard_layouts() {
-            Ok(ok) => Some(Arc::new(ok)),
-            Err(err) => {
-                tracing::warn!("failed to load keyboard layouts: {}", err);
-                None
-            }
-        };
+        let layouts_opt = keyboard_layouts
+            .then(xkb_data::all_keyboard_layouts)
+            .and_then(|result| match result {
+                Ok(ok) => Some(Arc::new(ok)),
+                Err(err) => {
+                    tracing::warn!("failed to load keyboard layouts: {}", err);
+                    None
+                }
+            });
 
         let app = Self {
             wayland_connection: None,
@@ -125,6 +129,7 @@ impl<M: From<Message> + Send + 'static> Common<M> {
             fallback_background: widget::image::Handle::from_bytes(
                 include_bytes!("../res/background.png").as_slice(),
             ),
+            keyboard_layouts,
             layouts_opt,
             network_icon_opt: None,
             on_output_event: None,
@@ -468,7 +473,9 @@ impl<M: From<Message> + Send + 'static> Common<M> {
             _ => None,
         }));
 
-        if let Some(conn) = self.wayland_connection.clone() {
+        if self.keyboard_layouts
+            && let Some(conn) = self.wayland_connection.clone()
+        {
             subscriptions.push(
                 keyboard_layout_wayland::subscription(conn).map(Message::KeyboardLayoutWayland),
             );

@@ -89,6 +89,7 @@ impl GreeterProxy {
             run_as_user(&user, || {
                 user_data.load_config_as_user();
                 user_data.load_wallpapers_as_user();
+                user_data.load_outputs_as_user();
             })
             .map_err(|err| GreeterError::RunAsUser(err.to_string()))?;
 

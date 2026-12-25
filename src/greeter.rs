@@ -1144,7 +1144,7 @@ impl cosmic::Application for App {
     fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Message>) {
         core.set_app_type(cosmic::core::AppType::System);
         let mut tasks = Vec::new();
-        let (mut common, common_task) = Common::init(core);
+        let (mut common, common_task) = Common::init(core, true);
         common.on_output_event = Some(Box::new(|output_event, output| {
             Message::OutputEvent(output_event, output)
         }));

@@ -750,7 +750,10 @@ impl cosmic::Application for App {
     fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
         core.set_app_type(cosmic::core::AppType::System);
 
-        let (mut common, common_task) = Common::init(core);
+        let tablet = tablet::Tablet::new();
+        // The tablet lock screen has no layout menu. Parsing all layouts would
+        // only delay the PIN prompt.
+        let (mut common, common_task) = Common::init(core, !tablet.enabled);
         common.on_output_event = Some(Box::new(|output_event, output| {
             Message::OutputEvent(output_event, output)
         }));
@@ -774,7 +777,7 @@ impl cosmic::Application for App {
             phone_unlock_attempt: None,
             phone_unlock_sequence: 0,
             fingerprint_hint: None,
-            tablet: tablet::Tablet::new(),
+            tablet,
         };
 
         let task = if cfg!(feature = "logind") && app.flags.logind_available {

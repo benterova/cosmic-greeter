@@ -128,6 +128,22 @@ impl UserData {
         }
     }
 
+    /// Read the display setup, which the greeter applies for the selected user.
+    pub fn load_outputs_as_user(&mut self) {
+        let xdg = xdg::BaseDirectories::new();
+        self.kdl_output_lists = xdg
+            .get_state_home()
+            .map(|mut s| {
+                s.push("cosmic-comp/outputs.ron");
+                let lists = randr::load_outputs(Some(&s));
+                lists
+                    .into_iter()
+                    .map(|l| KdlDocument::from(l).to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
     fn load_icon_as_user(&mut self) {
         //TODO: use accountsservice?
         let icon_paths = [
@@ -171,7 +187,8 @@ impl UserData {
     }
 
     /// Read what both the lock screen and the greeter show. The greeter also needs
-    /// [`Self::load_wallpapers_as_user`]. The lock screen does not draw a wallpaper.
+    /// [`Self::load_wallpapers_as_user`] and [`Self::load_outputs_as_user`]. The
+    /// lock screen draws no wallpaper and leaves the displays as they are.
     pub fn load_config_as_user(&mut self) {
         self.icon_opt = None;
         self.theme_opt = None;
@@ -282,19 +299,6 @@ impl UserData {
                 tracing::error!("failed to create cosmic-comp config handler: {}", err);
             }
         };
-
-        let xdg = xdg::BaseDirectories::new();
-        self.kdl_output_lists = xdg
-            .get_state_home()
-            .map(|mut s| {
-                s.push("cosmic-comp/outputs.ron");
-                let lists = randr::load_outputs(Some(&s));
-                lists
-                    .into_iter()
-                    .map(|l| KdlDocument::from(l).to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
 
         match cosmic_config::Config::new("com.system76.CosmicAppletTime", TimeAppletConfig::VERSION)
         {
