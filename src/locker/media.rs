@@ -2,7 +2,7 @@
 
 //! Media players and the lock screen.
 //!
-//! A video that nobody can see pauses when the session is locked. Music goes on, as on a phone.
+//! Locking pauses nothing: what plays goes on, videos too, until it ends or the user stops it.
 //! The resting page shows the player that matters, which this module follows on the session bus.
 //! Players are other programs: every answer has a time limit, and nothing here runs in the
 //! thread that draws.
@@ -51,63 +51,6 @@ pub enum Command {
     PlayPause,
     Next,
     Previous,
-}
-
-/// Players do not say whether they show a video. Music has an album, videos and streams have none.
-fn is_music(metadata: &HashMap<String, OwnedVariant>) -> bool {
-    metadata
-        .get("xesam:album")
-        .and_then(|album| album.downcast_ref::<&str>().ok())
-        .is_some_and(|album| !album.trim().is_empty())
-}
-
-/// Pause every player that plays something else than music.
-pub async fn pause_videos() {
-    if let Err(err) = pause_all().await {
-        tracing::warn!("cannot pause media players: {err}");
-    }
-}
-
-async fn pause_all() -> zbus::Result<()> {
-    let session = Connection::session().await?;
-    let names = DBusProxy::new(&session).await?.list_names().await?;
-    let players = names.iter().filter(|name| name.starts_with(PREFIX));
-    // One that hangs does not hold up the others.
-    let paused = players.map(|name| {
-        let pause = pause(&session, name.as_str());
-        async move {
-            match tokio::time::timeout(Duration::from_secs(3), pause).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => tracing::warn!("cannot pause {name}: {err}"),
-                Err(_) => tracing::warn!("cannot pause {name}: no answer"),
-            }
-        }
-    });
-    futures_util::future::join_all(paused).await;
-    Ok(())
-}
-
-async fn pause(session: &Connection, name: &str) -> zbus::Result<()> {
-    let properties = "org.freedesktop.DBus.Properties";
-    let reply = session
-        .call_method(Some(name), PATH, Some(properties), "GetAll", &(PLAYER))
-        .await?;
-    let player: HashMap<String, OwnedVariant> = reply.body().deserialize()?;
-    let playing = player
-        .get("PlaybackStatus")
-        .and_then(|status| status.downcast_ref::<&str>().ok())
-        .is_some_and(|status| status == "Playing");
-    let metadata = player
-        .get("Metadata")
-        .and_then(|metadata| metadata.try_clone().ok())
-        .and_then(|metadata| metadata.try_into().ok())
-        .unwrap_or_default();
-    if playing && !is_music(&metadata) {
-        session
-            .call_method(Some(name), PATH, Some(PLAYER), "Pause", &())
-            .await?;
-    }
-    Ok(())
 }
 
 /// Pass a tap on a button to its player.
@@ -432,18 +375,6 @@ fn file_path(url: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use zbus::Variant;
-
-    #[test]
-    fn music_has_an_album() {
-        let with = |album: &str| {
-            let album = Variant::from(album).try_to_owned().unwrap();
-            HashMap::from([("xesam:album".to_owned(), album)])
-        };
-        assert!(is_music(&with("Rain Sounds")));
-        // As Brave does for a video
-        assert!(!is_music(&with("")));
-        assert!(!is_music(&HashMap::new()));
-    }
 
     fn value<'a>(value: impl Into<Variant<'a>>) -> OwnedVariant {
         value.into().try_to_owned().unwrap()
