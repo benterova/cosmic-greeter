@@ -108,6 +108,8 @@ pub struct Tablet {
     screen_off: bool,
     /// Outputs that turned while the screen was off.
     turned: Vec<WlOutput>,
+    /// This program took over a session that was locked already.
+    pub recovered: bool,
     media: Option<Media>,
     notices: Vec<Group>,
 }
@@ -128,6 +130,7 @@ impl Tablet {
             subsurfaces: HashMap::new(),
             screen_off: false,
             turned: Vec::new(),
+            recovered: false,
             media: None,
             notices: Vec::new(),
         }
@@ -145,7 +148,15 @@ impl Tablet {
         self.waiting = false;
         self.notice = None;
         self.keyboard_was_open = set_on_screen_keyboard(false);
-        present()
+        // A locker that crashed and came back has not locked anything. What plays then was started on the lock screen.
+        if std::mem::take(&mut self.recovered) {
+            return present();
+        }
+        let pause = cosmic::task::future(async {
+            media::pause_videos().await;
+            AppMessage::None
+        });
+        Task::batch([present(), pause])
     }
 
     pub fn unlocked(&mut self) {

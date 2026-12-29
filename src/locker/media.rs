@@ -2,7 +2,8 @@
 
 //! Media players and the lock screen.
 //!
-//! Locking pauses nothing: what plays goes on, videos too, until it ends or the user stops it.
+//! A video that nobody can see pauses when the session is locked. Music, audiobooks and YouTFast go on, as on an iPad.
+//! What is started on the lock screen plays on: only the moment of locking pauses.
 //! The resting page shows the player that matters, which this module follows on the session bus.
 //! Players are other programs: every answer has a time limit, and nothing here runs in the
 //! thread that draws.
@@ -51,6 +52,102 @@ pub enum Command {
     PlayPause,
     Next,
     Previous,
+}
+
+/// What a player plays, as far as locking is concerned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Sound,
+    Video,
+}
+
+/// Players do not say whether they show a video, so the known ones are told apart by `name`, their name on the bus.
+/// Of the others, a file tells it by its ending. Else music has an album, videos and streams have none.
+fn kind(name: &str, metadata: &HashMap<String, OwnedVariant>) -> Kind {
+    let name = name.strip_prefix(PREFIX).unwrap_or(name).to_lowercase();
+    let is = |app: &str| {
+        let rest = name.strip_prefix(app);
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(".instance"))
+    };
+    // Tsukimi has a player for music and one for films and series. The latter names the series as album.
+    let tsukimi = ["io.github.cosmic_ext.tsukimitablet", "moe.tsuna.tsukimi"];
+    if tsukimi.iter().any(|app| is(&format!("{app}.mpv"))) || is("stremio") {
+        return Kind::Video;
+    }
+    // YouTFast goes on without pictures.
+    if tsukimi.iter().any(|app| is(app)) || ["spotifast", "audiobooks", "youtfast"].iter().any(|app| is(app)) {
+        return Kind::Sound;
+    }
+    let text = |key: &str| {
+        let value = metadata.get(key);
+        value
+            .and_then(|value| value.downcast_ref::<&str>().ok())
+            .unwrap_or_default()
+    };
+    if let Some(path) = file_path(text("xesam:url")) {
+        let ending = path.extension().and_then(|ending| ending.to_str());
+        match ending.unwrap_or_default().to_lowercase().as_str() {
+            "mkv" | "mp4" | "m4v" | "webm" | "avi" | "mov" | "ts" | "m2ts" | "mpg" | "mpeg" | "ogv"
+            | "wmv" | "flv" | "3gp" => return Kind::Video,
+            "mp3" | "m4a" | "m4b" | "flac" | "opus" | "ogg" | "oga" | "wav" | "aac" | "wma"
+            | "mka" => return Kind::Sound,
+            _ => {}
+        }
+    }
+    if text("xesam:album").trim().is_empty() {
+        Kind::Video
+    } else {
+        Kind::Sound
+    }
+}
+
+/// Pause every player that plays a video.
+pub async fn pause_videos() {
+    if let Err(err) = pause_all().await {
+        tracing::warn!("cannot pause media players: {err}");
+    }
+}
+
+async fn pause_all() -> zbus::Result<()> {
+    let session = Connection::session().await?;
+    let names = DBusProxy::new(&session).await?.list_names().await?;
+    let players = names.iter().filter(|name| name.starts_with(PREFIX));
+    // One that hangs does not hold up the others.
+    let paused = players.map(|name| {
+        let pause = pause(&session, name.as_str());
+        async move {
+            match tokio::time::timeout(Duration::from_secs(3), pause).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!("cannot pause {name}: {err}"),
+                Err(_) => tracing::warn!("cannot pause {name}: no answer"),
+            }
+        }
+    });
+    futures_util::future::join_all(paused).await;
+    Ok(())
+}
+
+async fn pause(session: &Connection, name: &str) -> zbus::Result<()> {
+    let properties = "org.freedesktop.DBus.Properties";
+    let reply = session
+        .call_method(Some(name), PATH, Some(properties), "GetAll", &(PLAYER))
+        .await?;
+    let player: HashMap<String, OwnedVariant> = reply.body().deserialize()?;
+    let playing = player
+        .get("PlaybackStatus")
+        .and_then(|status| status.downcast_ref::<&str>().ok())
+        .is_some_and(|status| status == "Playing");
+    let metadata = player
+        .get("Metadata")
+        .and_then(|metadata| metadata.try_clone().ok())
+        .and_then(|metadata| metadata.try_into().ok())
+        .unwrap_or_default();
+    if playing && kind(name, &metadata) == Kind::Video {
+        session
+            .call_method(Some(name), PATH, Some(PLAYER), "Pause", &())
+            .await?;
+    }
+    Ok(())
 }
 
 /// Pass a tap on a button to its player.
@@ -375,6 +472,35 @@ fn file_path(url: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use zbus::Variant;
+
+    #[test]
+    fn videos_and_sound_are_told_apart() {
+        let with = |album: Option<&str>, url: &str| {
+            let mut metadata = HashMap::from([("xesam:url".to_owned(), value(url))]);
+            metadata.extend(album.map(|album| ("xesam:album".to_owned(), value(album))));
+            metadata
+        };
+        let on = |name: &str, album, url| kind(&format!("{PREFIX}{name}"), &with(album, url));
+        let tsukimi = "io.github.cosmic_ext.TsukimiTablet";
+        // A film, and a series, which has an album
+        assert_eq!(on(&format!("{tsukimi}.mpv"), None, ""), Kind::Video);
+        assert_eq!(on(&format!("{tsukimi}.mpv"), Some("A Series"), ""), Kind::Video);
+        assert_eq!(on("moe.tsuna.tsukimi.mpv", Some("A Series"), ""), Kind::Video);
+        assert_eq!(on("Stremio", Some("A Series"), ""), Kind::Video);
+        // These go on, also without an album: a podcast, a book without chapters, a video on YouTube
+        for name in [tsukimi, "spotifast", "spotifast.instance42", "audiobooks", "youtfast"] {
+            assert_eq!(on(name, None, ""), Kind::Sound, "{name}");
+        }
+        // Brave gives an empty album for a video
+        let brave = "brave.instance1234";
+        assert_eq!(on(brave, Some(""), "https://example.org/watch"), Kind::Video);
+        assert_eq!(on(brave, None, ""), Kind::Video);
+        assert_eq!(on(brave, Some("Rain Sounds"), "https://example.org/"), Kind::Sound);
+        // A player of files
+        assert_eq!(on("mpv", Some("A Series"), "file:///srv/a.MKV"), Kind::Video);
+        assert_eq!(on("mpv", None, "file:///srv/a%20b.mp3"), Kind::Sound);
+        assert_eq!(on("youtfaster", None, ""), Kind::Video);
+    }
 
     fn value<'a>(value: impl Into<Variant<'a>>) -> OwnedVariant {
         value.into().try_to_owned().unwrap()

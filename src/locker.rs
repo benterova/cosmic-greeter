@@ -822,6 +822,7 @@ impl cosmic::Application for App {
                 // Recover previously locked state
                 tracing::info!("recovering previous locked state");
                 app.state = State::Locking;
+                app.tablet.recovered = true;
                 lock()
             } else {
                 // When logind is available, wait for lock signal
